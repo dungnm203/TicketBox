@@ -152,7 +152,7 @@ pnpm db:seed
 - [docs/API_DESIGN.md](docs/API_DESIGN.md) — Thiết kế 32 route, phân loại CP/AP, mã lỗi và luồng đặt vé
 - [docs/DOCKER_COMPOSE.md](docs/DOCKER_COMPOSE.md) — Chi tiết Docker Compose, Toxiproxy chaos và kiểm tra replication
 - [docs/adr/0001-synchronous-replication.md](docs/adr/0001-synchronous-replication.md) — Quyết định dùng synchronous replication & giao thức retry cùng `Idempotency-Key`
-- [AGENT.md](AGENT.md) — Quy tắc hệ thống và tiêu chuẩn kiểm chứng
+- [AGENTS.md](AGENTS.md) — Quy tắc hệ thống và tiêu chuẩn kiểm chứng
 
 ---
 

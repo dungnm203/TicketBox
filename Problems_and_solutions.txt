@@ -1,5 +1,5 @@
 TICKETBOX — PROBLEMS & SOLUTIONS
-(Race Condition • Scaling • CAP — dựa trên Tech_stacks.md & AGENT.md)
+(Race Condition • Scaling • CAP — dựa trên Tech_stacks.md & AGENTS.md)
 
 Quy ước mỗi mục:
   Problem    : hiện tượng
