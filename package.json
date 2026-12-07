@@ -21,6 +21,9 @@
     "typecheck": "turbo run typecheck",
     "lint": "turbo run lint",
     "test": "turbo run test",
+    "test:db": "pnpm --filter @ticketbox/database test:db",
+    "test:booking": "pnpm --filter @ticketbox/api test:booking",
+    "test:race": "pnpm --filter @ticketbox/api test:race",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

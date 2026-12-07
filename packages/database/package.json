@@ -18,9 +18,10 @@
     "db:status": "tsx src/migrate.ts status",
     "db:seed": "tsx src/seed.ts",
     "build": "prisma generate && tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "lint": "eslint src",
-    "test": "vitest run --passWithNoTests"
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "lint": "eslint src test",
+    "test": "vitest run src",
+    "test:db": "vitest run test"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.3.0",

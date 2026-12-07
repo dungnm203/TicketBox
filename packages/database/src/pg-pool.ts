@@ -1,4 +1,14 @@
-import { Pool, type PoolClient } from 'pg';
+import { Client, Pool, type PoolClient } from 'pg';
+
+export type DirectPgClient = Client;
+
+export function createDirectPgClient(connectionString?: string): DirectPgClient {
+  const url = connectionString ?? process.env.DATABASE_DIRECT_URL ?? process.env.DATABASE_URL;
+  if (!url) {
+    throw new Error('DATABASE_DIRECT_URL or DATABASE_URL is required');
+  }
+  return new Client({ connectionString: url });
+}
 
 interface PgNotice {
   message?: string;
@@ -13,6 +23,7 @@ export interface CpTransactionOptions {
   isolation?: IsolationMode;
   lockTimeoutMs?: number;
   statementTimeoutMs?: number;
+  pool?: Pick<Pool, 'connect'>;
 }
 
 export class CommitStatusUnknownError extends Error {
@@ -83,7 +94,7 @@ export async function runCpTransaction<T>(
   fn: (client: PoolClient) => Promise<T>,
   options: CpTransactionOptions = {},
 ): Promise<T> {
-  const pool = getPrimaryPool();
+  const pool = options.pool ?? getPrimaryPool();
   const client = await pool.connect();
 
   const lockTimeoutMs =

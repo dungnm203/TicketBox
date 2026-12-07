@@ -7,9 +7,12 @@
     "dev": "tsx watch src/main.ts",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/main.js",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "lint": "eslint src",
-    "test": "vitest run --passWithNoTests"
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "lint": "eslint src test",
+    "test": "vitest run src --passWithNoTests",
+    "test:booking": "vitest run test/booking-api.contract.test.ts test/booking-idempotency.test.ts",
+    "test:race": "vitest run test/booking-concurrency.test.ts",
+    "test:all": "vitest run"
   },
   "dependencies": {
     "@fastify/cors": "^11.0.0",
