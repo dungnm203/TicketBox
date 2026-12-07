@@ -1,0 +1,354 @@
+TICKETBOX — PROBLEMS & SOLUTIONS
+(Race Condition • Scaling • CAP — dựa trên Tech_stacks.md & AGENT.md)
+
+Quy ước mỗi mục:
+  Problem    : hiện tượng
+  Nguyên nhân: vì sao xảy ra
+  Solution   : cách xử lý
+  Công nghệ  : thành phần trong stack chịu trách nhiệm
+  Verify     : cách chứng minh đã giải quyết (test / metric)
+
+==========================================================================
+PHẦN A — RACE CONDITION & TOÀN VẸN DỮ LIỆU
+==========================================================================
+
+1. Problem: 2 người mua cùng 1 ghế trong cùng một thời điểm (double-booking).
+   Nguyên nhân: Cả 2 request cùng đọc "available" rồi cùng ghi "held" (check-then-act).
+   Solution:
+   - Lock phải nằm ở DB (hoặc hệ thống phân tán), KHÔNG dùng lock/mutex trong RAM Node.js
+     vì có nhiều API instance sau Nginx -> mỗi instance có lock riêng, vô dụng.
+   - Chọn 1 trong các strategy (có thể benchmark A/B):
+     a Pessimistic: SELECT ... FOR UPDATE NOWAIT -> ai đến sau nhận 409 ngay, không xếp hàng chờ.
+     b Optimistic CAS: UPDATE event_seat SET status='held', version=version+1
+        WHERE event_seat_id=$1 AND status='available' AND version=$2 -> rowCount = 0 nghĩa là thua.
+     c SERIALIZABLE (SSI) + retry khi lỗi 40001 (chế độ benchmark).
+   - Lưới an toàn cuối cùng: Partial Unique Index
+     uq_seat_hold__active_seat ON seat_hold(event_seat_id) WHERE status IN ('active','confirmed')
+     -> kể cả code sai, DB vẫn từ chối (23505 -> 409 SEAT_ALREADY_HELD).
+   Công nghệ: PostgreSQL 17 (row lock, MVCC, partial unique index), prismaPrimary().
+   Verify: 50+ request đồng thời qua LB vào 1 ghế -> đúng 1 lần 201, N-1 lần 409, 0 lần 500.
+
+2. Problem: Server sập giữa chừng, vé đã bán nhưng không được ghi nhận (hoặc ghi nửa vời).
+   Nguyên nhân: Nhiều câu lệnh ghi không nằm trong cùng một đơn vị nguyên tử.
+   Solution:
+   - Gói toàn bộ thay đổi trạng thái (seat, hold, order, tier counter) trong 1 transaction -> lỗi thì rollback.
+   - Side effect sau commit (gửi vé, email, đẩy queue, broadcast seat map) KHÔNG gọi trực tiếp,
+     mà INSERT vào outbox_event TRONG CÙNG transaction (xem mục 19).
+   - Trường hợp tiền đã trừ ở cổng thanh toán nhưng server sập trước khi ghi DB:
+     job reconciliation trong worker định kỳ đối soát với payment provider theo payment_ref
+     -> confirm bù hoặc refund.
+   Công nghệ: PostgreSQL transaction (kể cả Transactional DDL cho migration), Transactional Outbox, apps/worker.
+
+3. Problem: Thời gian payment không khớp với thời gian giữ ghế.
+   VD: payment 3s nhưng hold 10 phút; hoặc ngược lại user bỏ ngang -> ghế bị giữ "ma".
+   Nguyên nhân: Hold là trạng thái tạm, cần cả đường kết thúc sớm (thành công) lẫn đường hết hạn (bỏ ngang).
+   Solution:
+   - Hold có seat_hold_expires_at (TTL, VD 10 phút), tính bằng NOW() của DB (không dùng giờ server Node).
+   - Payment thành công -> webhook/callback gọi TX2 confirm: held -> sold ngay, không cần đợi hết TTL.
+   - User bỏ ngang -> worker sweeper nhả ghế hết hạn bằng
+     SELECT ... WHERE status='active' AND expires_at <= NOW() FOR UPDATE SKIP LOCKED LIMIT 100.
+   - User chủ động hủy -> endpoint release (idempotent) nhả ngay.
+   - Tách 2 transaction ngắn: TX1 (hold) -> gọi cổng thanh toán (ngoài transaction) -> TX2 (confirm).
+     KHÔNG giữ transaction/lock DB trong lúc chờ payment (xem mục 13).
+   Công nghệ: PostgreSQL, apps/worker (sweeper), BullMQ (xử lý webhook có retry).
+
+4. Problem: Truy vấn DB chậm, scan hàng triệu dòng.
+   Solution:
+   - Composite index theo thứ tự cột được lọc: (event_id, area_id, event_seat_status), area_type nằm ở bảng area.
+   - Partial index cho truy vấn nóng: ON event_seat(event_id, area_id) WHERE event_seat_status='available'.
+   - Covering index (INCLUDE seat_label, price) để Index-Only Scan cho seat map.
+   - Keyset pagination (WHERE id > $last ORDER BY id LIMIT n) thay cho OFFSET với danh sách lớn.
+   - Không COUNT(*) mỗi request để hiển thị số ghế còn lại -> dùng counter trong ticket_tier hoặc snapshot seat map trên Redis.
+   - Luôn kiểm tra bằng EXPLAIN (ANALYZE, BUFFERS).
+   - Lưu ý trade-off: index càng nhiều thì ghi càng chậm và mất HOT update (xem mục 38).
+   Công nghệ: PostgreSQL index, Prisma ($queryRaw cho query tối ưu), pg_stat_statements.
+
+5. Problem: Thêm chi nhánh/website bán vé ở khu vực khác, 2 nơi cùng bán 1 vé.
+   Solution:
+   - Single-leader: mọi giao dịch ghi (hold/confirm) đi về 1 Primary -> uniqueness do 1 nơi quyết định (CP).
+   - Mỗi khu vực có Read Replica + Redis cache riêng cho phần đọc (AP): catalog, seat map có thể stale.
+   - Browser được phép thấy dữ liệu cũ, nhưng lúc hold vẫn bị Primary kiểm tra lại -> chỉ 1 người thắng.
+   - Trade-off: khu vực xa Primary có write latency cao hơn. Hướng mở rộng: chia "home region" theo
+     event (mỗi event chỉ có 1 leader), dùng UUID v7 cho ID nếu sau này nhiều nơi cùng sinh ID.
+   Công nghệ: PostgreSQL Streaming Replication, @prisma/extension-read-replicas, prismaPrimary().
+
+6. Problem: Lượng request quá lớn lúc mở bán (flash-sale, hàng chục nghìn request/giây).
+   Solution (chặn theo nhiều lớp, càng lọc sớm càng tốt):
+   - Lớp 1 — Nginx Load Balancer (least_conn) phân tải cho nhiều API instance stateless (api-1..3).
+   - Lớp 2 — Distributed rate limit trên Redis (@fastify/rate-limit + Redis store) theo user/IP,
+     dùng chung giữa mọi instance.
+   - Lớp 3 — Virtual Waiting Room: user vào hàng đợi (Redis Sorted Set), mỗi giây chỉ cho N người
+     vào trang chọn ghế, cấp token có ký (jose JWT) có hạn dùng (xem mục 29).
+   - Lớp 4 — Redis Lua atomic pre-gate: giảm counter tồn kho trong Redis, hết vé thì trả SOLD_OUT ngay,
+     không chạm DB. Redis chỉ để chặn bớt, KHÔNG có quyền quyết định cuối cùng.
+   - Lớp 5 — PgBouncer (transaction pooling) để hàng nghìn kết nối từ app dùng chung vài chục
+     connection thật tới PostgreSQL.
+   - Đọc (catalog, seat map) đi Redis cache / Read Replica, Primary chỉ phục vụ ghi.
+   - Việc nặng (gửi vé, email, webhook) đẩy sang BullMQ cho apps/worker xử lý bất đồng bộ.
+   - Quá tải thì fast-fail 503 SERVICE_BUSY + Retry-After thay vì để request treo.
+   Công nghệ: Nginx, Fastify, Redis/Valkey + ioredis (Lua EVALSHA), PgBouncer, BullMQ.
+   Verify: k6 500–5.000 VUs, đo RPS, p95/p99, oversell == 0.
+
+7. Problem: Bán lố vé khu đứng (General Admission — không có số ghế, chỉ có số lượng).
+   Nguyên nhân: Đọc qty -> tính trong app -> ghi lại (lost update).
+   Solution:
+   - Một câu UPDATE nguyên tử, không đọc trước:
+     UPDATE ticket_tier SET held_qty = held_qty + $n
+     WHERE ticket_tier_id=$1 AND sold_qty + held_qty + $n <= capacity RETURNING ...
+     -> rowCount = 0 là SOLD_OUT.
+   - CHECK constraint (sold + held <= capacity, các giá trị >= 0) làm lưới an toàn (23514 -> 409 SOLD_OUT).
+   Công nghệ: PostgreSQL atomic UPDATE + CHECK constraint.
+
+8. Problem: Hot row contention — hàng nghìn request cùng UPDATE 1 dòng ticket_tier.
+   Nguyên nhân: Row lock trên 1 dòng khiến mọi request phải đi lần lượt -> throughput bị chặn trần, latency tăng vọt.
+   Solution:
+   - Redis Lua pre-gate chặn bớt từ trước, chỉ ~capacity request đi tới DB.
+   - Sharded counter: chia capacity thành K dòng con (bucket), request chọn ngẫu nhiên/SKIP LOCKED một bucket còn hàng.
+   - Hoặc biến vé GA thành K "slot" rời rạc, cấp phát bằng FOR UPDATE SKIP LOCKED LIMIT $qty.
+   - lock_timeout = '2s' để không xếp hàng vô hạn.
+   Công nghệ: PostgreSQL SKIP LOCKED, Redis Lua. Benchmark bằng k6.
+
+9. Problem: Deadlock khi giữ nhiều ghế cùng lúc. User A giữ [A,B], user B giữ [B,A].
+   Solution:
+   - Canonical lock ordering: luôn sort event_seat_id tăng dần trước khi FOR UPDATE (ORDER BY id ASC).
+   - Nếu vẫn bị 40P01 -> retry tối đa 3 lần với exponential backoff + full jitter.
+   - SET LOCAL lock_timeout / statement_timeout để không treo connection.
+   Công nghệ: PostgreSQL deadlock detector, retry helper trong application layer.
+   Verify: race test chồng chéo [A,B] vs [B,A] -> 0 deadlock chưa xử lý.
+
+10. Problem: User bấm 2 lần / mạng timeout rồi client gửi lại -> tạo 2 hold, trừ tiền 2 lần.
+    Solution:
+    - Bắt buộc header Idempotency-Key cho mọi mutation (hold, confirm, cancel, webhook).
+    - Bảng idempotency_record UNIQUE(scope, key) + request_hash + status (in_progress|completed|failed) + response JSONB.
+    - INSERT ... ON CONFLICT DO NOTHING RETURNING: request đầu thắng, các request trùng sau đó nhận lại
+      response cũ; cùng key nhưng payload khác -> 422 IDEMPOTENCY_KEY_PAYLOAD_MISMATCH.
+    - Request trùng đến lúc bản gốc đang in_progress -> trả 409/425 + Retry-After.
+    Công nghệ: PostgreSQL unique constraint. Verify: bắn 20 request cùng key đồng thời -> chỉ tạo 1 booking.
+
+11. Problem: Payment webhook bị gửi nhiều lần hoặc đến sai thứ tự (VD: "failed" đến sau "succeeded").
+    Solution:
+    - Unique theo provider_event_id -> nhận trùng thì bỏ qua.
+    - State machine nguyên tử: UPDATE booking_order SET status='confirmed' WHERE id=$1 AND status='pending'
+      -> chuyển trạng thái không hợp lệ thì rowCount = 0, bỏ qua và ghi audit.
+    - Xác thực chữ ký webhook (HMAC secret) trước khi xử lý.
+    - Nhận webhook -> trả 200 nhanh -> đẩy BullMQ xử lý có retry.
+    Công nghệ: PostgreSQL, BullMQ, state-machine validator trong packages/contracts.
+
+12. Problem: Race giữa hết hạn hold và confirm: sweeper vừa nhả ghế đúng lúc webhook confirm tới.
+    Solution:
+    - TX2 confirm lock cả seat_hold + event_seat, kiểm tra status='active' AND expires_at > NOW() trong cùng TX.
+    - Sweeper chỉ claim bằng FOR UPDATE SKIP LOCKED -> dòng nào đang được confirm thì sweeper bỏ qua.
+    - Kết quả luôn loại trừ nhau: hoặc confirmed, hoặc released, không bao giờ cả hai.
+    Công nghệ: PostgreSQL row lock + SKIP LOCKED.
+
+13. Problem: Transaction dài giữ lock và connection trong lúc gọi API ngoài (payment, email).
+    Nguyên nhân: Gọi HTTP bên trong $transaction -> lock bị giữ vài giây, pool cạn, request khác bị timeout dây chuyền.
+    Solution: Chỉ dùng transaction ngắn. TX1 hold -> gọi ngoài -> TX2 confirm idempotent.
+    Không await HTTP/Redis/sleep bên trong transaction. Đặt timeout cho interactive transaction của Prisma.
+    Công nghệ: Prisma $transaction (timeout, maxWait), SET LOCAL statement_timeout.
+
+14. Problem: Write skew — giới hạn "mỗi user tối đa 4 vé/event" bị vượt.
+    Nguyên nhân: 2 request song song cùng đếm được 3 vé rồi cùng INSERT -> thành 5.
+    (Row lock không chặn được vì dòng mới chưa tồn tại — phantom.)
+    Solution (chọn 1):
+    - pg_advisory_xact_lock(hash(user_id, event_id)) để tuần tự hóa theo cặp user-event (dùng được qua PgBouncer
+      vì là lock theo transaction).
+    - Bảng counter user_event_quota(user_id, event_id, qty) + CHECK (qty <= 4) + UPDATE nguyên tử.
+    - Hoặc SERIALIZABLE + retry 40001.
+    Công nghệ: PostgreSQL advisory lock / CHECK / SSI.
+
+15. Problem: Lệch giờ giữa các instance (clock skew) khiến tính hạn hold sai.
+    Solution: Chỉ dùng NOW() của PostgreSQL Primary làm nguồn thời gian duy nhất cho expires_at và so sánh hết hạn.
+    TTL countdown trên UI chỉ để hiển thị, server tính từ expires_at do server trả về.
+
+16. Problem: User/Order IDOR — user A confirm/hủy hold của user B bằng cách đổi ID.
+    Solution: Luôn thêm điều kiện sở hữu vào WHERE (AND user_id = $currentUser), không chỉ kiểm tra ở controller.
+    Công nghệ: jose JWT, guard @RequirePermission, điều kiện SQL.
+
+==========================================================================
+PHẦN B — ĐỒNG BỘ GIỮA DB, REDIS, QUEUE (DUAL-WRITE)
+==========================================================================
+
+17. Problem: Redis và DB lệch nhau. Redis đã giảm counter nhưng DB commit lỗi (hoặc ngược lại)
+    -> hiện "hết vé" dù DB vẫn còn, hoặc ngược lại.
+    Solution:
+    - Redis chỉ là cổng chặn (gate), DB là nguồn sự thật.
+    - DB thất bại -> bù lại Redis (INCR) trong khối finally.
+    - Job reconciliation định kỳ: đặt lại counter Redis = capacity - sold - held lấy từ DB.
+    - Key có version theo event để reset sạch.
+    Công nghệ: ioredis Lua, apps/worker cron.
+
+18. Problem: Redis failover (Sentinel/replica) làm mất các lệnh ghi gần nhất (Redis replication là async).
+    Solution: Chấp nhận được vì Redis không phải nguồn quyết định cuối cùng; chạy reconciliation sau failover.
+    Không bao giờ coi "Redis nói còn" là đủ để xác nhận vé.
+
+19. Problem: Dual write — commit DB xong nhưng đẩy job BullMQ / publish Redis thất bại -> mất sự kiện (vé không được gửi).
+    Solution: Transactional Outbox.
+    - INSERT outbox_event trong cùng TX với thay đổi nghiệp vụ.
+    - Outbox relay (worker) poll bằng FOR UPDATE SKIP LOCKED -> đẩy BullMQ/PubSub -> đánh dấu dispatched.
+    - Nhiều worker chạy song song vẫn không đụng nhau.
+    Công nghệ: PostgreSQL, apps/worker, BullMQ.
+
+20. Problem: Outbox / BullMQ giao tin at-least-once -> 1 sự kiện bị xử lý 2 lần (gửi 2 email vé).
+    Solution: Consumer phải idempotent: dedupe theo outbox_event_id (bảng processed_event UNIQUE
+    hoặc jobId = event_id trong BullMQ).
+
+21. Problem: Nhiều worker replica cùng quét và xử lý trùng dòng (sweeper, outbox relay).
+    Solution: FOR UPDATE SKIP LOCKED + LIMIT batch -> mỗi worker claim một tập dòng riêng.
+    Không dùng session advisory lock qua PgBouncer (xem mục 24).
+
+==========================================================================
+PHẦN C — SCALING
+==========================================================================
+
+22. Problem: Rate limit / session / hold timer lưu trong RAM -> sai khi chạy nhiều instance sau LB.
+    Solution: API stateless. Mọi state dùng chung để ở Redis (rate limit, waiting room) hoặc PostgreSQL (hold, order).
+    Rate limit dùng sliding window / token bucket bằng Lua để tránh burst ở biên của fixed window.
+    Công nghệ: Redis, @fastify/rate-limit Redis store.
+
+23. Problem: Cạn connection DB khi scale thêm instance (3 API × pool 20 + worker > max_connections).
+    Solution:
+    - PgBouncer transaction mode.
+    - Ngân sách: api_instances*api_pool + worker_instances*worker_pool <= pgbouncer max_client_conn;
+      default_pool_size < postgres max_connections * 0.8.
+    - Pool nhỏ (thường 10–20 mỗi instance) thường cho throughput tốt hơn pool lớn.
+    Công nghệ: PgBouncer, pg pool tuning. Verify: theo dõi SHOW POOLS khi chạy k6.
+
+24. Problem: Tính năng PostgreSQL bị hỏng khi đi qua PgBouncer transaction mode.
+    Nguyên nhân: Mỗi transaction có thể chạy trên 1 connection backend khác nhau.
+    Solution:
+    - Dùng SET LOCAL thay cho SET.
+    - Dùng pg_advisory_xact_lock thay cho pg_advisory_lock.
+    - Không LISTEN/NOTIFY qua PgBouncer (worker cần thì dùng connection trực tiếp).
+    - Cấu hình prepared statements tương thích (max_prepared_statements của PgBouncer 1.21+).
+
+25. Problem: Retry storm. Client và server cùng retry ngay lập tức -> tải nhân lên nhiều lần, hệ thống sập dây chuyền.
+    Solution: Exponential backoff + full jitter, giới hạn số lần retry (3), header Retry-After,
+    circuit breaker khi DB/Redis lỗi liên tục, UI không tự retry 409 (conflict là kết quả nghiệp vụ, không phải lỗi tạm).
+
+26. Problem: Cache stampede. Cache seat map/catalog hết hạn đúng giờ mở bán -> hàng nghìn request cùng đập vào DB.
+    Solution: Pre-warm cache trước giờ mở bán; single-flight (SET NX lock key, 1 request rebuild, số còn lại
+    đọc bản cũ); stale-while-revalidate; TTL có jitter.
+    Công nghệ: Redis, ioredis.
+
+27. Problem: Hot key trên Redis (1 event cực hot -> 1 key nhận toàn bộ traffic; Redis xử lý lệnh đơn luồng).
+    Solution: Micro-cache trong process 0.5–1s chỉ cho dữ liệu AP (catalog), tách key theo area, pipeline/MGET.
+    Không micro-cache dữ liệu CP.
+
+28. Problem: Realtime seat map khi có nhiều instance. User mở SSE tới api-1 nhưng ghế đổi ở api-2 -> user không thấy cập nhật.
+    Solution: Thay đổi ghế -> outbox -> Redis Pub/Sub -> mọi instance nhận và đẩy xuống SSE client của mình.
+    Gửi delta thay vì cả map; giới hạn số SSE connection mỗi instance; UI fallback sang polling (React Query refetch).
+
+29. Problem: Bot / phe vé tranh slot với người thật; waiting room không công bằng.
+    Solution: Redis Sorted Set (ZADD score = thời điểm vào) để vào theo thứ tự;
+    admission token ký bằng jose (exp ngắn, gắn user_id, chỉ dùng 1 lần); API hold bắt buộc có token;
+    rate limit theo user + IP; giới hạn số vé mỗi user (mục 14).
+
+30. Problem: Rolling deploy / scale down làm rớt request đang chạy (giữa transaction).
+    Solution: Graceful shutdown khi nhận SIGTERM: /health/ready trả lỗi để Nginx ngừng gửi request
+    -> xử lý xong request đang chạy -> dừng worker loop -> đóng Prisma/pg/Redis.
+    Transaction dở dang được DB tự rollback, client retry bằng Idempotency-Key là an toàn.
+
+31. Problem: Dashboard/thống kê nặng chạy trên Primary làm chậm luồng bán vé.
+    Solution: Chạy trên Read Replica, hoặc pre-aggregate bằng worker.
+    Lưu ý: query dài trên replica có thể bị hủy do xung đột recovery -> tinh chỉnh max_standby_streaming_delay /
+    hot_standby_feedback (trade-off: bloat trên Primary).
+
+==========================================================================
+PHẦN D — CAP THEOREM & PARTITION
+==========================================================================
+
+32. Problem: Read-your-writes bị vỡ. User vừa đặt vé xong, mở "Vé của tôi" (đọc replica) thì không thấy vé vì replica lag.
+    Solution:
+    - Dữ liệu của chính user (order, ticket) luôn đọc qua prismaPrimary().
+    - Hoặc "sticky primary" N giây sau khi ghi (cookie lưu thời điểm/LSN ghi cuối);
+      so sánh với pg_last_wal_replay_lsn() của replica, replica chưa bắt kịp thì đọc Primary.
+    Công nghệ: @prisma/extension-read-replicas + prismaPrimary(). Verify: Toxiproxy thêm 2000ms latency vào replica.
+
+33. Problem: Seat map trên replica/cache báo "còn" nhưng thực tế đã bán (stale read).
+    Solution: Chấp nhận (AP) cho phần hiển thị; bước hold luôn kiểm tra lại trên Primary (CP) -> trả 409,
+    UI hiển thị "ghế vừa có người giữ" và cập nhật lại map. Gắn header x-data-source để quan sát.
+
+34. Problem: Replica lag quá lớn hoặc replica mất kết nối.
+    Solution: Health check đo lag (pg_stat_replication / now() - pg_last_xact_replay_timestamp());
+    lag > REPLICA_MAX_LAG_MS -> circuit breaker chuyển đọc AP sang Redis cache hoặc Primary (có rate limit).
+    Metric db_replica_lag_seconds.
+
+35. Problem: Primary sập / bị cô lập mạng.
+    Solution:
+    - CP (hold/confirm/webhook) fail-closed 503 PRIMARY_UNAVAILABLE trong khoảng connect/statement timeout.
+      Không trả thành công giả, không âm thầm xếp hàng các lệnh confirm chưa được kiểm tra.
+    - AP (catalog, seat map xấp xỉ) vẫn phục vụ từ Replica/Redis -> minh họa đánh đổi CAP.
+    - Webhook payment đến lúc này -> trả lỗi để provider tự retry sau (provider có retry), hoặc lưu thô vào queue
+      để xử lý lại sau, không confirm ghế.
+    Verify: Toxiproxy cắt API <-> Primary.
+
+36. Problem: Failover Primary với async replication làm mất vé đã bán (RPO > 0) và nguy cơ split-brain.
+    Nguyên nhân: synchronous_commit=off/local -> commit trả về trước khi WAL tới replica.
+    QUYẾT ĐỊNH HIỆN TẠI: dùng SYNC replication (xem docs/adr/0001-synchronous-replication.md).
+    Solution:
+    - Primary: synchronous_standby_names = 'ANY 1 (replica_1, replica_2)' (chỉ có 1 replica thì 'FIRST 1 (replica_1)')
+      + synchronous_commit = on làm mặc định cho mọi transaction ghi -> RPO = 0.
+    - Transaction CP quan trọng (confirm, payment webhook, cancel/refund) đặt
+      SET LOCAL synchronous_commit = 'remote_apply' -> replica đã áp dụng xong mới trả OK
+      (đọc từ replica ngay sau đó vẫn thấy dữ liệu mới).
+    - Đánh đổi chấp nhận: ghi chậm hơn 1 vòng mạng; khi mọi sync standby bị cô lập thì commit bị treo
+      -> API fail-closed 503 PRIMARY_UNAVAILABLE sau timeout (CP thuần).
+    - Lưu ý: hủy lúc đang chờ sync (timeout) KHÔNG rollback, transaction đã commit ở local Primary
+      -> trạng thái "không rõ" -> client retry cùng Idempotency-Key để biết kết quả thật.
+    - Sau failover vẫn chạy reconciliation với payment provider (phòng hờ).
+    - Split-brain: chỉ 1 Primary nhận ghi (fencing); failover tự động cần công cụ như Patroni
+      (ngoài stack hiện tại, ghi vào ADR như hướng mở rộng).
+    Công nghệ: PostgreSQL synchronous_commit, Toxiproxy để mô phỏng.
+
+37. Problem: Redis bị cô lập / timeout.
+    Solution:
+    - ioredis đặt timeout chặt (commandTimeout ~100–200ms), không treo request.
+    - CP: bỏ qua Redis gate, đi thẳng Primary nhưng giới hạn số request đồng thời mỗi instance
+      (semaphore cục bộ) + fast-fail 503 -> DB không bị dồn quá tải. Invariant oversell vẫn được giữ bởi DB.
+    - AP: đọc Replica với timeout ngắn hoặc trả snapshot cũ kèm header Warning: 110 "Response is Stale".
+    - Metric redis_fallback_total{path,reason}.
+
+==========================================================================
+PHẦN E — VẬN HÀNH DB DÀI HẠN
+==========================================================================
+
+38. Problem: Bảng event_seat / ticket_tier bị bloat (MVCC tạo dead tuple sau mỗi UPDATE trạng thái).
+    Solution: Tinh chỉnh autovacuum riêng cho bảng nóng (autovacuum_vacuum_scale_factor thấp);
+    fillfactor 80–90 để có HOT update; hạn chế index trên cột hay đổi (event_seat_status)
+    vì đổi cột có index thì mất HOT update -> cân nhắc với partial index ở mục 4 (benchmark để chọn).
+
+39. Problem: Các bảng seat_hold, idempotency_record, outbox_event, audit log phình to theo thời gian.
+    Solution: Job dọn dẹp theo TTL (idempotency 24–72h, outbox đã gửi 7 ngày);
+    declarative partitioning theo tháng cho outbox/audit để DROP PARTITION thay vì DELETE hàng loạt.
+
+40. Problem: Payment thành công nhưng hold đã hết hạn và ghế đã bán cho người khác (webhook đến muộn).
+    Solution:
+    - Khi bắt đầu thanh toán: chuyển hold sang 'payment_pending', gia hạn có giới hạn cứng
+      (VD tối đa +5 phút), sweeper không nhả trạng thái này trước hạn cứng.
+    - Nếu vẫn trễ: order -> 'payment_received_seat_lost' -> outbox -> tự động refund + thông báo.
+      Tuyệt đối không ghi đè ghế đã sold của người khác.
+
+41. Problem: Làm sao chứng minh "không bán lố" thay vì chỉ tin là không bán lố?
+    Solution:
+    - Câu SQL kiểm tra invariant chạy sau mỗi test và định kỳ
+      (đếm ghế có > 1 hold active/confirmed; tier có sold + held > capacity).
+    - Metric booking_oversell_detected_total luôn phải = 0; k6 threshold làm fail test nếu vi phạm.
+    - Race test dùng barrier (Promise.all bắn cùng lúc), chạy lặp nhiều vòng vì lỗi race không xuất hiện mỗi lần.
+    Công nghệ: Vitest, k6, prom-client, Grafana.
+
+42. Problem: Khó debug khi request đi qua LB -> nhiều instance -> PgBouncer -> Primary/Replica/Redis.
+    Solution: requestId + instanceId trong mọi log (pino); OpenTelemetry trace xuyên suốt;
+    header x-upstream-instance, x-data-source, x-replica-lag-ms; metric db_tx_retry_total{sqlstate}.
+    Công nghệ: pino, OpenTelemetry, Prometheus/Grafana.
+
+==========================================================================
+BẢNG TÓM TẮT: MÃ LỖI POSTGRESQL -> HÀNH VI
+==========================================================================
+  40P01 deadlock_detected      -> retry (backoff + jitter, tối đa 3 lần)
+  40001 serialization_failure  -> retry (SSI)
+  55P03 lock_not_available     -> NOWAIT: 409 SEAT_CONFLICT; strategy khác: retry
+  23505 unique_violation       -> 409 SEAT_ALREADY_HELD hoặc trả lại kết quả cũ (idempotency replay)
+  23514 check_violation        -> 409 SOLD_OUT
+  57014 query_canceled (statement_timeout) -> 503 SERVICE_BUSY + Retry-After
+  Connection refused/timeout tới Primary   -> 503 PRIMARY_UNAVAILABLE (fail-closed)

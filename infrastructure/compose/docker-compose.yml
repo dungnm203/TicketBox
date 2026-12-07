@@ -1,0 +1,258 @@
+name: ticketbox
+
+services:
+  # ==========================================================================
+  # 1. PostgreSQL 17 Primary (RW / CP — synchronous_commit = on)
+  # ==========================================================================
+  postgres-primary:
+    image: postgres:17-alpine
+    container_name: ticketbox-pg-primary
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ticketbox}
+      POSTGRES_USER: ${POSTGRES_USER:-ticketbox}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ticketbox_dev_pass}
+      POSTGRES_REPLICATOR_USER: ${POSTGRES_REPLICATOR_USER:-replicator}
+      POSTGRES_REPLICATOR_PASSWORD: ${POSTGRES_REPLICATOR_PASSWORD:-replicator_dev_pass}
+      PG_SYNCHRONOUS_COMMIT: ${PG_SYNCHRONOUS_COMMIT:-on}
+      PG_SYNCHRONOUS_STANDBY_NAMES: ${PG_SYNCHRONOUS_STANDBY_NAMES:-FIRST 1 (replica_1)}
+      TZ: UTC
+    ports:
+      - "${PG_PRIMARY_PORT:-5435}:5432"
+    volumes:
+      - pg_primary_data:/var/lib/postgresql/data
+      - ./postgres/init-primary.sh:/docker-entrypoint-initdb.d/01-init-primary.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ticketbox} -d ${POSTGRES_DB:-ticketbox}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    networks:
+      - ticketbox-net
+
+  # ==========================================================================
+  # 2. Toxiproxy (Chaos & CAP partition/latency proxy)
+  #    - 8474  : HTTP Control API
+  #    - 15432 : pg_primary     -> postgres-primary:5432
+  #    - 15433 : pg_replica     -> postgres-replica:5432
+  #    - 15434 : pg_replication -> postgres-primary:5432 (WAL stream tới replica)
+  #    - 16379 : redis          -> redis:6379
+  # ==========================================================================
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    container_name: ticketbox-toxiproxy
+    restart: unless-stopped
+    command: ["-host", "0.0.0.0", "-config", "/config/toxiproxy.json"]
+    ports:
+      - "${TOXIPROXY_API_PORT:-8474}:8474"
+      - "${TOXIPROXY_PG_PRIMARY_PORT:-15432}:15432"
+      - "${TOXIPROXY_PG_REPLICA_PORT:-15433}:15433"
+      - "${TOXIPROXY_PG_REPLICATION_PORT:-15434}:15434"
+      - "${TOXIPROXY_REDIS_PORT:-16379}:16379"
+    volumes:
+      - ./toxiproxy/toxiproxy.json:/config/toxiproxy.json:ro
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    networks:
+      - ticketbox-net
+
+  # ==========================================================================
+  # 3. PostgreSQL 17 Sync Streaming Replica (RO / AP — replica_1)
+  # ==========================================================================
+  postgres-replica:
+    image: postgres:17-alpine
+    container_name: ticketbox-pg-replica
+    restart: unless-stopped
+    entrypoint: ["sh", "/scripts/entrypoint-replica.sh"]
+    environment:
+      PRIMARY_HOST: toxiproxy
+      PRIMARY_PORT: 15434
+      POSTGRES_DB: ${POSTGRES_DB:-ticketbox}
+      POSTGRES_USER: ${POSTGRES_USER:-ticketbox}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ticketbox_dev_pass}
+      POSTGRES_REPLICATOR_USER: ${POSTGRES_REPLICATOR_USER:-replicator}
+      POSTGRES_REPLICATOR_PASSWORD: ${POSTGRES_REPLICATOR_PASSWORD:-replicator_dev_pass}
+      REPLICA_NAME: replica_1
+      REPLICA_SLOT: replica_1_slot
+      PGDATA: /var/lib/postgresql/data
+      TZ: UTC
+    ports:
+      - "${PG_REPLICA_PORT:-5433}:5432"
+    volumes:
+      - pg_replica_data:/var/lib/postgresql/data
+      - ./postgres/entrypoint-replica.sh:/scripts/entrypoint-replica.sh:ro
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      toxiproxy:
+        condition: service_started
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-ticketbox} -d ${POSTGRES_DB:-ticketbox} && psql -U ${POSTGRES_USER:-ticketbox} -d ${POSTGRES_DB:-ticketbox} -tAc 'SELECT pg_is_in_recovery()' | grep -qx t"
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    networks:
+      - ticketbox-net
+
+  # ==========================================================================
+  # 3b. PostgreSQL 17 Replica 2 (optional profile `ha` — test ANY 1 quorum)
+  # ==========================================================================
+  postgres-replica-2:
+    image: postgres:17-alpine
+    container_name: ticketbox-pg-replica-2
+    profiles: ["ha"]
+    restart: unless-stopped
+    entrypoint: ["sh", "/scripts/entrypoint-replica.sh"]
+    environment:
+      PRIMARY_HOST: postgres-primary
+      PRIMARY_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-ticketbox}
+      POSTGRES_USER: ${POSTGRES_USER:-ticketbox}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ticketbox_dev_pass}
+      POSTGRES_REPLICATOR_USER: ${POSTGRES_REPLICATOR_USER:-replicator}
+      POSTGRES_REPLICATOR_PASSWORD: ${POSTGRES_REPLICATOR_PASSWORD:-replicator_dev_pass}
+      REPLICA_NAME: replica_2
+      REPLICA_SLOT: replica_2_slot
+      PGDATA: /var/lib/postgresql/data
+      TZ: UTC
+    ports:
+      - "${PG_REPLICA_2_PORT:-5434}:5432"
+    volumes:
+      - pg_replica_2_data:/var/lib/postgresql/data
+      - ./postgres/entrypoint-replica.sh:/scripts/entrypoint-replica.sh:ro
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-ticketbox} -d ${POSTGRES_DB:-ticketbox} && psql -U ${POSTGRES_USER:-ticketbox} -d ${POSTGRES_DB:-ticketbox} -tAc 'SELECT pg_is_in_recovery()' | grep -qx t"
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    networks:
+      - ticketbox-net
+
+  # ==========================================================================
+  # 4. PgBouncer (transaction pooling -> toxiproxy:15432 -> postgres-primary)
+  # ==========================================================================
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.23.1-p3
+    container_name: ticketbox-pgbouncer
+    restart: unless-stopped
+    environment:
+      DB_HOST: toxiproxy
+      DB_PORT: 15432
+      DB_USER: ${POSTGRES_USER:-ticketbox}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-ticketbox_dev_pass}
+      DB_NAME: ${POSTGRES_DB:-ticketbox}
+      LISTEN_PORT: 6432
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      MAX_CLIENT_CONN: ${PGBOUNCER_MAX_CLIENT_CONN:-300}
+      DEFAULT_POOL_SIZE: ${PGBOUNCER_DEFAULT_POOL_SIZE:-25}
+      MIN_POOL_SIZE: ${PGBOUNCER_MIN_POOL_SIZE:-5}
+      RESERVE_POOL_SIZE: ${PGBOUNCER_RESERVE_POOL_SIZE:-5}
+      RESERVE_POOL_TIMEOUT: 3
+      MAX_PREPARED_STATEMENTS: ${PGBOUNCER_MAX_PREPARED_STATEMENTS:-100}
+      SERVER_RESET_QUERY: DISCARD ALL
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits
+      ADMIN_USERS: ${POSTGRES_USER:-ticketbox}
+    ports:
+      - "${PGBOUNCER_PORT:-6432}:6432"
+    depends_on:
+      postgres-replica:
+        condition: service_healthy
+      toxiproxy:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U ${POSTGRES_USER:-ticketbox}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    networks:
+      - ticketbox-net
+
+  # ==========================================================================
+  # 5. Redis 7 (Cache AP, Rate Limit, Lua Gate, Pub/Sub, BullMQ)
+  #    Lưu ý: noeviction bắt buộc để BullMQ không bị mất job keys
+  # ==========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: ticketbox-redis
+    restart: unless-stopped
+    command:
+      [
+        "redis-server",
+        "--appendonly", "yes",
+        "--maxmemory", "256mb",
+        "--maxmemory-policy", "noeviction"
+      ]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    networks:
+      - ticketbox-net
+
+  # ==========================================================================
+  # 6. Observability (optional profile `observability`)
+  # ==========================================================================
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: ticketbox-prometheus
+    profiles: ["observability"]
+    restart: unless-stopped
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - ticketbox-net
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: ticketbox-grafana
+    profiles: ["observability"]
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    ports:
+      - "${GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    networks:
+      - ticketbox-net
+
+volumes:
+  pg_primary_data:
+  pg_replica_data:
+  pg_replica_2_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  ticketbox-net:
+    driver: bridge

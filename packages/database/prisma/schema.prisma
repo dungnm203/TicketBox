@@ -1,0 +1,319 @@
+// Mirror chính xác schema trong database/migrations/*.up.sql
+// KHÔNG chạy `prisma migrate` — chỉ dùng `pnpm db:migrate` và `pnpm db:generate`.
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model AppUser {
+  userId             BigInt    @id @default(autoincrement()) @map("user_id")
+  appUserPublicId    String    @unique @map("app_user_public_id") @db.Uuid
+  appUserEmail       String    @unique @map("app_user_email")
+  appUserPasswordHash String   @map("app_user_password_hash")
+  appUserDisplayName String    @map("app_user_display_name")
+  appUserRole        String    @default("customer") @map("app_user_role")
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  deletedAt          DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  bookingOrders   BookingOrder[]
+  seatHolds       SeatHold[]
+  userEventQuotas UserEventQuota[]
+
+  @@map("app_user")
+}
+
+model Venue {
+  venueId      BigInt   @id @default(autoincrement()) @map("venue_id")
+  venueName    String   @map("venue_name")
+  venueAddress String   @map("venue_address")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  events Event[]
+
+  @@map("venue")
+}
+
+model Event {
+  eventId                 BigInt   @id @default(autoincrement()) @map("event_id")
+  eventPublicId           String   @unique @map("event_public_id") @db.Uuid
+  venueId                 BigInt   @map("venue_id")
+  eventName               String   @map("event_name")
+  eventStartsAt           DateTime @map("event_starts_at") @db.Timestamptz(6)
+  eventSaleStartsAt       DateTime @map("event_sale_starts_at") @db.Timestamptz(6)
+  eventStatus             String   @default("draft") @map("event_status")
+  eventMaxTicketsPerUser  Int      @default(4) @map("event_max_tickets_per_user")
+  eventHoldTtlSeconds     Int      @default(600) @map("event_hold_ttl_seconds")
+  eventWaitingRoomEnabled Boolean  @default(false) @map("event_waiting_room_enabled")
+  createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt               DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  venue           Venue            @relation(fields: [venueId], references: [venueId])
+  eventAreas      EventArea[]
+  eventSeats      EventSeat[]
+  ticketTiers     TicketTier[]
+  bookingOrders   BookingOrder[]
+  userEventQuotas UserEventQuota[]
+
+  @@index([eventStatus, eventStartsAt], map: "idx_event__status_starts_at")
+  @@map("event")
+}
+
+model EventArea {
+  eventAreaId          BigInt   @id @default(autoincrement()) @map("event_area_id")
+  eventId              BigInt   @map("event_id")
+  eventAreaName        String   @map("event_area_name")
+  eventAreaType        String   @map("event_area_type")
+  eventAreaPriceAmount BigInt   @map("event_area_price_amount")
+  eventAreaCurrency    String   @default("VND") @map("event_area_currency")
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  event      Event       @relation(fields: [eventId], references: [eventId])
+  eventSeats EventSeat[]
+  ticketTier TicketTier?
+
+  @@unique([eventId, eventAreaName], map: "uq_event_area__event_name")
+  @@map("event_area")
+}
+
+model EventSeat {
+  eventSeatId      BigInt   @id @default(autoincrement()) @map("event_seat_id")
+  eventAreaId      BigInt   @map("event_area_id")
+  eventId          BigInt   @map("event_id")
+  eventSeatRow     String   @map("event_seat_row")
+  eventSeatNumber  Int      @map("event_seat_number")
+  eventSeatStatus  String   @default("available") @map("event_seat_status")
+  eventSeatVersion Int      @default(1) @map("event_seat_version")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  eventArea EventArea  @relation(fields: [eventAreaId], references: [eventAreaId])
+  event     Event      @relation(fields: [eventId], references: [eventId])
+  seatHolds SeatHold[]
+  tickets   Ticket[]
+
+  @@unique([eventAreaId, eventSeatRow, eventSeatNumber], map: "uq_event_seat__position")
+  @@map("event_seat")
+}
+
+model TicketTier {
+  ticketTierId       BigInt   @id @default(autoincrement()) @map("ticket_tier_id")
+  eventAreaId        BigInt   @unique @map("event_area_id")
+  eventId            BigInt   @map("event_id")
+  ticketTierCapacity Int      @map("ticket_tier_capacity")
+  ticketTierSoldQty  Int      @default(0) @map("ticket_tier_sold_qty")
+  ticketTierHeldQty  Int      @default(0) @map("ticket_tier_held_qty")
+  ticketTierVersion  Int      @default(1) @map("ticket_tier_version")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  eventArea EventArea  @relation(fields: [eventAreaId], references: [eventAreaId])
+  event     Event      @relation(fields: [eventId], references: [eventId])
+  tierHolds TierHold[]
+  tickets   Ticket[]
+
+  @@map("ticket_tier")
+}
+
+model BookingOrder {
+  bookingOrderId                BigInt    @id @default(autoincrement()) @map("booking_order_id")
+  bookingOrderPublicId          String    @unique @map("booking_order_public_id") @db.Uuid
+  userId                        BigInt    @map("user_id")
+  eventId                       BigInt    @map("event_id")
+  bookingOrderStatus            String    @default("pending") @map("booking_order_status")
+  bookingOrderTotalAmount       BigInt    @map("booking_order_total_amount")
+  bookingOrderCurrency          String    @default("VND") @map("booking_order_currency")
+  bookingOrderExpiresAt         DateTime  @map("booking_order_expires_at") @db.Timestamptz(6)
+  bookingOrderPaymentDeadlineAt DateTime? @map("booking_order_payment_deadline_at") @db.Timestamptz(6)
+  bookingOrderVersion           Int       @default(1) @map("booking_order_version")
+  createdAt                     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                     DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  user      AppUser    @relation(fields: [userId], references: [userId])
+  event     Event      @relation(fields: [eventId], references: [eventId])
+  seatHolds SeatHold[]
+  tierHolds TierHold[]
+  payments  Payment[]
+  tickets   Ticket[]
+
+  @@index([userId, createdAt(sort: Desc)], map: "idx_booking_order__user_created")
+  @@map("booking_order")
+}
+
+model SeatHold {
+  seatHoldId          BigInt   @id @default(autoincrement()) @map("seat_hold_id")
+  bookingOrderId      BigInt   @map("booking_order_id")
+  eventSeatId         BigInt   @map("event_seat_id")
+  userId              BigInt   @map("user_id")
+  seatHoldStatus      String   @default("active") @map("seat_hold_status")
+  seatHoldPriceAmount BigInt   @map("seat_hold_price_amount")
+  seatHoldExpiresAt   DateTime @map("seat_hold_expires_at") @db.Timestamptz(6)
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  bookingOrder BookingOrder @relation(fields: [bookingOrderId], references: [bookingOrderId])
+  eventSeat    EventSeat    @relation(fields: [eventSeatId], references: [eventSeatId])
+  user         AppUser      @relation(fields: [userId], references: [userId])
+
+  @@index([bookingOrderId], map: "idx_seat_hold__booking_order")
+  @@map("seat_hold")
+}
+
+model TierHold {
+  tierHoldId              BigInt   @id @default(autoincrement()) @map("tier_hold_id")
+  bookingOrderId          BigInt   @map("booking_order_id")
+  ticketTierId            BigInt   @map("ticket_tier_id")
+  tierHoldQty             Int      @map("tier_hold_qty")
+  tierHoldStatus          String   @default("active") @map("tier_hold_status")
+  tierHoldUnitPriceAmount BigInt   @map("tier_hold_unit_price_amount")
+  tierHoldExpiresAt       DateTime @map("tier_hold_expires_at") @db.Timestamptz(6)
+  createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt               DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  bookingOrder BookingOrder @relation(fields: [bookingOrderId], references: [bookingOrderId])
+  ticketTier   TicketTier   @relation(fields: [ticketTierId], references: [ticketTierId])
+
+  @@index([bookingOrderId], map: "idx_tier_hold__booking_order")
+  @@map("tier_hold")
+}
+
+model UserEventQuota {
+  userId                  BigInt   @map("user_id")
+  eventId                 BigInt   @map("event_id")
+  userEventQuotaUsedQty   Int      @default(0) @map("user_event_quota_used_qty")
+  userEventQuotaLimitQty  Int      @map("user_event_quota_limit_qty")
+  createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt               DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  user  AppUser @relation(fields: [userId], references: [userId])
+  event Event   @relation(fields: [eventId], references: [eventId])
+
+  @@id([userId, eventId])
+  @@map("user_event_quota")
+}
+
+model Payment {
+  paymentId          BigInt   @id @default(autoincrement()) @map("payment_id")
+  bookingOrderId     BigInt   @map("booking_order_id")
+  paymentProvider    String   @map("payment_provider")
+  paymentProviderRef String   @unique @map("payment_provider_ref")
+  paymentStatus      String   @default("initiated") @map("payment_status")
+  paymentAmount      BigInt   @map("payment_amount")
+  paymentCurrency    String   @default("VND") @map("payment_currency")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  bookingOrder  BookingOrder          @relation(fields: [bookingOrderId], references: [bookingOrderId])
+  webhookEvents PaymentWebhookEvent[]
+
+  @@index([bookingOrderId], map: "idx_payment__booking_order")
+  @@map("payment")
+}
+
+model PaymentWebhookEvent {
+  paymentWebhookEventId                 BigInt    @id @default(autoincrement()) @map("payment_webhook_event_id")
+  paymentWebhookEventProvider           String    @map("payment_webhook_event_provider")
+  paymentWebhookEventProviderEventId    String    @map("payment_webhook_event_provider_event_id")
+  paymentId                             BigInt?   @map("payment_id")
+  paymentWebhookEventPayload            Json      @map("payment_webhook_event_payload") @db.JsonB
+  paymentWebhookEventStatus             String    @default("received") @map("payment_webhook_event_status")
+  paymentWebhookEventAttemptCount       Int       @default(0) @map("payment_webhook_event_attempt_count")
+  paymentWebhookEventDurabilityVerified Boolean   @default(false) @map("payment_webhook_event_durability_verified")
+  paymentWebhookEventProcessedAt        DateTime? @map("payment_webhook_event_processed_at") @db.Timestamptz(6)
+  createdAt                             DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                             DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  payment Payment? @relation(fields: [paymentId], references: [paymentId])
+
+  @@unique([paymentWebhookEventProvider, paymentWebhookEventProviderEventId], map: "uq_payment_webhook_event__provider_event")
+  @@map("payment_webhook_event")
+}
+
+model Ticket {
+  ticketId       BigInt   @id @default(autoincrement()) @map("ticket_id")
+  ticketCode     String   @unique @map("ticket_code")
+  bookingOrderId BigInt   @map("booking_order_id")
+  eventSeatId    BigInt?  @map("event_seat_id")
+  ticketTierId   BigInt?  @map("ticket_tier_id")
+  ticketStatus   String   @default("valid") @map("ticket_status")
+  ticketIssuedAt DateTime @default(now()) @map("ticket_issued_at") @db.Timestamptz(6)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  bookingOrder BookingOrder @relation(fields: [bookingOrderId], references: [bookingOrderId])
+  eventSeat    EventSeat?   @relation(fields: [eventSeatId], references: [eventSeatId])
+  ticketTier   TicketTier?  @relation(fields: [ticketTierId], references: [ticketTierId])
+
+  @@index([bookingOrderId], map: "idx_ticket__booking_order")
+  @@map("ticket")
+}
+
+model IdempotencyRecord {
+  idempotencyRecordId                 BigInt   @id @default(autoincrement()) @map("idempotency_record_id")
+  idempotencyRecordScope              String   @map("idempotency_record_scope")
+  idempotencyRecordKey                String   @map("idempotency_record_key")
+  userId                              BigInt   @map("user_id")
+  idempotencyRecordRequestHash        String   @map("idempotency_record_request_hash")
+  idempotencyRecordStatus             String   @default("in_progress") @map("idempotency_record_status")
+  idempotencyRecordLockToken          String   @map("idempotency_record_lock_token") @db.Uuid
+  idempotencyRecordLockedBy           String   @map("idempotency_record_locked_by")
+  idempotencyRecordLockedUntil        DateTime @map("idempotency_record_locked_until") @db.Timestamptz(6)
+  idempotencyRecordAttemptCount       Int      @default(1) @map("idempotency_record_attempt_count")
+  idempotencyRecordDurabilityVerified Boolean  @default(false) @map("idempotency_record_durability_verified")
+  idempotencyRecordHttpStatus         Int?     @map("idempotency_record_http_status")
+  idempotencyRecordResponse           Json?    @map("idempotency_record_response") @db.JsonB
+  idempotencyRecordExpiresAt          DateTime @map("idempotency_record_expires_at") @db.Timestamptz(6)
+  createdAt                           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                           DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@unique([idempotencyRecordScope, userId, idempotencyRecordKey], map: "uq_idempotency_record__scope_key")
+  @@index([idempotencyRecordExpiresAt], map: "idx_idempotency_record__expires_at")
+  @@map("idempotency_record")
+}
+
+model OutboxEvent {
+  outboxEventId            BigInt    @id @default(autoincrement()) @map("outbox_event_id")
+  outboxEventAggregateType String    @map("outbox_event_aggregate_type")
+  outboxEventAggregateId   BigInt    @map("outbox_event_aggregate_id")
+  outboxEventType          String    @map("outbox_event_type")
+  outboxEventPayload       Json      @map("outbox_event_payload") @db.JsonB
+  outboxEventStatus        String    @default("pending") @map("outbox_event_status")
+  outboxEventAttemptCount  Int       @default(0) @map("outbox_event_attempt_count")
+  outboxEventAvailableAt   DateTime  @default(now()) @map("outbox_event_available_at") @db.Timestamptz(6)
+  outboxEventDispatchedAt  DateTime? @map("outbox_event_dispatched_at") @db.Timestamptz(6)
+  createdAt                DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@map("outbox_event")
+}
+
+model ProcessedEvent {
+  processedEventConsumer String   @map("processed_event_consumer")
+  outboxEventId          BigInt   @map("outbox_event_id")
+  processedAt            DateTime @default(now()) @map("processed_at") @db.Timestamptz(6)
+
+  @@id([processedEventConsumer, outboxEventId])
+  @@map("processed_event")
+}
+
+model AuditLog {
+  auditLogId         BigInt   @id @default(autoincrement()) @map("audit_log_id")
+  auditLogEntityType String   @map("audit_log_entity_type")
+  auditLogEntityId   BigInt   @map("audit_log_entity_id")
+  auditLogFromStatus String?  @map("audit_log_from_status")
+  auditLogToStatus   String   @map("audit_log_to_status")
+  auditLogActor      String   @map("audit_log_actor")
+  auditLogRequestId  String?  @map("audit_log_request_id")
+  auditLogMetadata   Json     @default("{}") @map("audit_log_metadata") @db.JsonB
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([auditLogEntityType, auditLogEntityId, createdAt(sort: Desc)], map: "idx_audit_log__entity")
+  @@map("audit_log")
+}

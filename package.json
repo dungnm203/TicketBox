@@ -1,0 +1,37 @@
+{
+  "name": "ticketbox-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@11.6.0",
+  "engines": {
+    "node": ">=24.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "infra:up": "docker compose -f infrastructure/compose/docker-compose.yml up -d",
+    "infra:up:obs": "docker compose -f infrastructure/compose/docker-compose.yml --profile observability up -d",
+    "infra:down": "docker compose -f infrastructure/compose/docker-compose.yml down",
+    "db:migrate": "pnpm --filter @ticketbox/database db:migrate",
+    "db:rollback": "pnpm --filter @ticketbox/database db:rollback",
+    "db:status": "pnpm --filter @ticketbox/database db:status",
+    "db:seed": "pnpm --filter @ticketbox/database db:seed",
+    "db:generate": "pnpm --filter @ticketbox/database db:generate",
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "lint": "turbo run lint",
+    "test": "turbo run test",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.35.0",
+    "eslint": "^9.35.0",
+    "prettier": "^3.6.2",
+    "tsx": "^4.20.5",
+    "turbo": "^2.5.6",
+    "typescript": "~5.9.2",
+    "typescript-eslint": "^8.44.0",
+    "vitest": "^3.2.4"
+  }
+}

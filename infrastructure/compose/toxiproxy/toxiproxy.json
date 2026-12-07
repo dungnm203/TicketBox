@@ -1,0 +1,26 @@
+[
+  {
+    "name": "pg_primary",
+    "listen": "0.0.0.0:15432",
+    "upstream": "postgres-primary:5432",
+    "enabled": true
+  },
+  {
+    "name": "pg_replica",
+    "listen": "0.0.0.0:15433",
+    "upstream": "postgres-replica:5432",
+    "enabled": true
+  },
+  {
+    "name": "pg_replication",
+    "listen": "0.0.0.0:15434",
+    "upstream": "postgres-primary:5432",
+    "enabled": true
+  },
+  {
+    "name": "redis",
+    "listen": "0.0.0.0:16379",
+    "upstream": "redis:6379",
+    "enabled": true
+  }
+]
