@@ -24,17 +24,17 @@
 
 ---
 
-## Chặng 2 — Core Booking API (TDD Green Phase) [NEXT]
+## Chặng 2 — Core Booking API (TDD Green Phase) [DONE]
 **Tiêu chí hoàn thành:** `pnpm -r typecheck`, `pnpm -r lint`, `pnpm -r test`, `pnpm test:db`, `pnpm test:booking`, `pnpm test:race` đều **GREEN 100%** và `oversell == 0`.
-- [ ] Global `DomainError` exception filter, `ZodPipe`, `RequestContext` interceptor (`x-request-id`, `x-upstream-instance`, `x-data-source`, `x-lock-strategy`)
-- [ ] Auth guard hỗ trợ `AUTH_MODE=dev` (`x-dev-user`) và JWT (`jose`)
-- [ ] `IdempotencyService`: atomic lease (`INSERT ... ON CONFLICT`), `422` payload mismatch, `409 IN_PROGRESS`, lease takeover (`locked_until <= NOW()` + `FOR UPDATE NOWAIT`), fencing token (`lock_token`), `503 COMMIT_STATUS_UNKNOWN` + sync barrier (`durability_verified`)
-- [ ] `InventoryService`: `sortLockIdsAscending`, `pessimistic_nowait`, `optimistic_cas`, `serializable_ssi`, `pessimistic_skip_locked`, atomic GA tier update & `user_event_quota` upsert/check, retry `40P01`/`40001` bằng `computeRetryDelayMs`
-- [ ] `BookingModule`: `POST /api/v1/orders`, `GET /api/v1/orders/:orderId` (chống IDOR), `GET /api/v1/me/orders`, `GET /api/v1/me/tickets`, `POST /api/v1/orders/:orderId/checkout`, `POST /api/v1/orders/:orderId/cancel`
+- [x] Global `DomainError` exception filter, `ZodPipe`, `RequestContext` interceptor (`x-request-id`, `x-upstream-instance`, `x-data-source`, `x-lock-strategy`)
+- [x] Auth guard hỗ trợ `AUTH_MODE=dev` (`x-dev-user`) và JWT (`jose`)
+- [x] `IdempotencyService`: atomic lease (`INSERT ... ON CONFLICT`), `422` payload mismatch, `409 IN_PROGRESS`, lease takeover (`locked_until <= NOW()` + `FOR UPDATE NOWAIT`), fencing token (`lock_token`), `503 COMMIT_STATUS_UNKNOWN` + sync barrier (`durability_verified`)
+- [x] `InventoryService`: `sortLockIdsAscending`, `pessimistic_nowait`, `optimistic_cas`, `serializable_ssi`, `pessimistic_skip_locked`, atomic GA tier update & `user_event_quota` upsert/check, retry `40P01`/`40001` bằng `computeRetryDelayMs`
+- [x] `BookingModule`: `POST /api/v1/orders`, `GET /api/v1/orders/:orderId` (chống IDOR), `GET /api/v1/me/orders`, `GET /api/v1/me/tickets`, `POST /api/v1/orders/:orderId/checkout`, `POST /api/v1/orders/:orderId/cancel`
 
 ---
 
-## Chặng 3 — Background Worker, Payment Webhook, Catalog AP & Waiting Room [PENDING]
+## Chặng 3 — Background Worker, Payment Webhook, Catalog AP & Waiting Room [NEXT]
 - [ ] `apps/worker`: `hold-sweeper` (`SKIP LOCKED`), `outbox-relay` (BullMQ + Redis Pub/Sub), `payment-processor` (TX2 `remote_apply` + `CommitStatusUnknownError` retry), `ticket-issuer`, `refund-processor`, `reconciliation`
 - [ ] `apps/api`: `payment` module (`POST /webhooks/payments/:provider` HMAC + `/mock-payments/:ref/complete`), `catalog` module (AP Redis + Replica + SSE `/seat-map/stream`), `waiting-room` (Redis Sorted Set + JWT admission token), `admin` & `lab` modules (`/lab/invariants`, `/lab/replication`, `/lab/chaos/*`)
 - [ ] Swagger/Scalar `/api/docs` + xuất `docs/api/openapi.json`, Prometheus `/metrics` (`prom-client`)

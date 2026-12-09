@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   CreateOrderSchema,
   IdempotencyKeySchema,
+  KeysetPaginationQuerySchema,
   LOCK_STRATEGIES,
   LockStrategySchema,
+  UuidParamSchema,
 } from './index.js';
 
 const VALID_EVENT_ID = '0193a100-1111-7000-8000-000000000001';
@@ -95,6 +97,31 @@ describe('booking.schemas', () => {
         expect(LockStrategySchema.parse(strategy)).toBe(strategy);
       }
       expect(LockStrategySchema.safeParse('in_memory_mutex').success).toBe(false);
+    });
+  });
+
+  describe('UuidParamSchema & KeysetPaginationQuerySchema', () => {
+    it('validates UUID route parameters', () => {
+      expect(UuidParamSchema.parse(VALID_EVENT_ID)).toBe(VALID_EVENT_ID);
+      expect(UuidParamSchema.safeParse('not-a-uuid').success).toBe(false);
+    });
+
+    it('parses keyset pagination query with empty cursor and defaults', () => {
+      expect(KeysetPaginationQuerySchema.parse({})).toEqual({
+        cursor: undefined,
+        limit: 20,
+      });
+      expect(KeysetPaginationQuerySchema.parse({ cursor: '', limit: '10' })).toEqual({
+        cursor: undefined,
+        limit: 10,
+      });
+      expect(KeysetPaginationQuerySchema.parse({ cursor: '42', limit: '50' })).toEqual({
+        cursor: 42n,
+        limit: 50,
+      });
+      expect(KeysetPaginationQuerySchema.safeParse({ cursor: '0' }).success).toBe(false);
+      expect(KeysetPaginationQuerySchema.safeParse({ cursor: 'abc' }).success).toBe(false);
+      expect(KeysetPaginationQuerySchema.safeParse({ limit: 101 }).success).toBe(false);
     });
   });
 });

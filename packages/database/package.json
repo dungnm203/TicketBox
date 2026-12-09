@@ -17,7 +17,7 @@
     "db:rollback": "tsx src/migrate.ts down",
     "db:status": "tsx src/migrate.ts status",
     "db:seed": "tsx src/seed.ts",
-    "build": "prisma generate && tsc -p tsconfig.json",
+    "build": "prisma generate && tsc -p tsconfig.json && node --input-type=module -e \"import fs from 'node:fs'; fs.cpSync('src/generated/prisma','dist/generated/prisma',{recursive:true});\"",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "lint": "eslint src test",
     "test": "vitest run src",

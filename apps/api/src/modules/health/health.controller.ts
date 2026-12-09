@@ -1,6 +1,8 @@
 import { Controller, Get } from '@nestjs/common';
 import { getPrimaryPool } from '@ticketbox/database';
+import { Public } from '../auth/api/auth.decorators.js';
 
+@Public()
 @Controller('health')
 export class HealthController {
   @Get('live')

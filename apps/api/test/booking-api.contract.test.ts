@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { ERROR_CODES } from '@ticketbox/contracts';
 import { disconnectDatabase } from '@ticketbox/database';
+import { SignJWT } from 'jose';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApiApp } from '../src/app.factory.js';
 import {
@@ -371,6 +372,70 @@ describe('Core Booking API — Contract, Validation, Ownership & State Machine (
       expect(cancelConfirmed.json<{ code: string }>().code).toBe(
         ERROR_CODES.INVALID_STATE_TRANSITION,
       );
+
+      await assertZeroOversellInvariants(fx.client, fx.eventId);
+    });
+  });
+
+  describe('GET /me/tickets, JWT (jose) auth & pessimistic_skip_locked', () => {
+    it('authenticates via jose Bearer JWT, returns owner tickets from Primary, and isolates other users', async () => {
+      const owner = fx.users[0]!;
+      const other = fx.users[1]!;
+
+      const created = await injectCreateOrder(app, {
+        userId: owner.userId,
+        idempotencyKey: `idem-skip-${randomUUID()}`,
+        lockStrategy: 'pessimistic_skip_locked',
+        payload: { eventId: fx.eventPublicId, seats: [Number(fx.seatIds[0])] },
+      });
+      expect(created.statusCode).toBe(201);
+      expect(created.headers['x-lock-strategy']).toBe('pessimistic_skip_locked');
+      const { orderId } = created.json<{ orderId: string }>();
+
+      const orderDb = await fx.client.query<{ booking_order_id: string }>(
+        `SELECT booking_order_id FROM booking_order WHERE booking_order_public_id = $1`,
+        [orderId],
+      );
+      const ticketCode = `TKT-${randomUUID().slice(0, 8).toUpperCase()}`;
+      await fx.client.query(
+        `INSERT INTO ticket (ticket_code, booking_order_id, event_seat_id, ticket_status)
+         VALUES ($1, $2, $3, 'valid')`,
+        [ticketCode, orderDb.rows[0]!.booking_order_id, fx.seatIds[0]],
+      );
+
+      const jwtSecret = process.env.JWT_SECRET ?? 'change-me-in-local-env-at-least-32-chars-long';
+      process.env.JWT_SECRET = jwtSecret;
+      const ownerJwt = await new SignJWT({ role: 'customer' })
+        .setProtectedHeader({ alg: 'HS256' })
+        .setSubject(owner.userId)
+        .setIssuedAt()
+        .setExpirationTime('10m')
+        .sign(new TextEncoder().encode(jwtSecret));
+
+      const ownerTickets = await app.inject({
+        method: 'GET',
+        url: '/api/v1/me/tickets?cursor=&limit=10',
+        headers: { authorization: `Bearer ${ownerJwt}` },
+      });
+      expect(ownerTickets.statusCode).toBe(200);
+      expect(ownerTickets.headers['x-data-source']).toBe('primary');
+      const body = ownerTickets.json<{
+        items: Array<{ ticketCode: string; orderId: string; seat: { eventSeatId: number } | null }>;
+        nextCursor: string | null;
+      }>();
+      expect(body.items).toHaveLength(1);
+      expect(body.items[0]?.ticketCode).toBe(ticketCode);
+      expect(body.items[0]?.orderId).toBe(orderId);
+      expect(body.items[0]?.seat?.eventSeatId).toBe(Number(fx.seatIds[0]));
+      expect(body.nextCursor).toBeNull();
+
+      const otherTickets = await app.inject({
+        method: 'GET',
+        url: '/api/v1/me/tickets',
+        headers: { 'x-dev-user': other.userId },
+      });
+      expect(otherTickets.statusCode).toBe(200);
+      expect(otherTickets.json<{ items: unknown[] }>().items).toHaveLength(0);
 
       await assertZeroOversellInvariants(fx.client, fx.eventId);
     });

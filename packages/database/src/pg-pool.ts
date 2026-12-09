@@ -1,6 +1,7 @@
 import { Client, Pool, type PoolClient } from 'pg';
 
 export type DirectPgClient = Client;
+export type PgPoolClient = PoolClient;
 
 export function createDirectPgClient(connectionString?: string): DirectPgClient {
   const url = connectionString ?? process.env.DATABASE_DIRECT_URL ?? process.env.DATABASE_URL;
