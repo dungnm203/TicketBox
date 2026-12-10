@@ -34,14 +34,14 @@
 
 ---
 
-## Chặng 3 — Background Worker, Payment Webhook, Catalog AP & Waiting Room [NEXT]
-- [ ] `apps/worker`: `hold-sweeper` (`SKIP LOCKED`), `outbox-relay` (BullMQ + Redis Pub/Sub), `payment-processor` (TX2 `remote_apply` + `CommitStatusUnknownError` retry), `ticket-issuer`, `refund-processor`, `reconciliation`
-- [ ] `apps/api`: `payment` module (`POST /webhooks/payments/:provider` HMAC + `/mock-payments/:ref/complete`), `catalog` module (AP Redis + Replica + SSE `/seat-map/stream`), `waiting-room` (Redis Sorted Set + JWT admission token), `admin` & `lab` modules (`/lab/invariants`, `/lab/replication`, `/lab/chaos/*`)
-- [ ] Swagger/Scalar `/api/docs` + xuất `docs/api/openapi.json`, Prometheus `/metrics` (`prom-client`)
+## Chặng 3 — Background Worker, Payment Webhook, Catalog AP & Waiting Room [DONE]
+- [x] `apps/worker`: `hold-sweeper` (`SKIP LOCKED`), `outbox-relay` (BullMQ + Redis Pub/Sub), `payment-processor` (TX2 `remote_apply` + `CommitStatusUnknownError` retry), `ticket-issuer`, `refund-processor`, `reconciliation`
+- [x] `apps/api`: `payment` module (`POST /webhooks/payments/:provider` HMAC + `/mock-payments/:ref/complete`), `catalog` module (AP Redis + Replica + SSE `/seat-map/stream`), `waiting-room` (Redis Sorted Set + JWT admission token), `admin` & `lab` modules (`/lab/invariants`, `/lab/replication`, `/lab/chaos/*`)
+- [x] Swagger/Scalar `/api/docs` + xuất `docs/api/openapi.json`, Prometheus `/metrics` (`prom-client`)
 
 ---
 
-## Chặng 4 — Scaling (Multi-Instance Nginx), CAP Chaos & k6 Load Benchmarks [PENDING]
+## Chặng 4 — Scaling (Multi-Instance Nginx), CAP Chaos & k6 Load Benchmarks [NEXT]
 - [ ] Thêm Nginx Load Balancer (`:4000`) + script `pnpm dev:cluster` (`api-1..3`)
 - [ ] Viết `tests/chaos/` (`pnpm test:chaos`): tự động hóa kiểm chứng Toxiproxy cho Redis partition, Primary partition, `pg_replication` lag 2000ms & `503 COMMIT_STATUS_UNKNOWN` recovery
 - [ ] Viết `tests/load/` (`pnpm test:load` — k6 flash-sale 500–5.000 VUs) & xuất ADR benchmark 5 lock strategies + sync vs async

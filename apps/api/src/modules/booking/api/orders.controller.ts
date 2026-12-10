@@ -1,4 +1,14 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Param, Post } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Inject,
+  Param,
+  Post,
+} from '@nestjs/common';
 import {
   CreateOrderSchema,
   UuidParamSchema,
@@ -30,8 +40,20 @@ export class OrdersController {
     @LockStrategyHeader() lockStrategy: LockStrategy,
     @ReqContext() ctx: TicketboxRequestContext,
     @Body(new ZodPipe(CreateOrderSchema)) body: CreateOrderInput,
+    @Headers('x-admission-token') rawAdmissionToken?: string | string[],
   ) {
-    return this.bookingService.createOrder(user, body, idempotencyKey, lockStrategy, ctx);
+    const admissionToken =
+      typeof rawAdmissionToken === 'string' && rawAdmissionToken.trim().length > 0
+        ? rawAdmissionToken.trim()
+        : undefined;
+    return this.bookingService.createOrder(
+      user,
+      body,
+      idempotencyKey,
+      lockStrategy,
+      ctx,
+      admissionToken,
+    );
   }
 
   @Get(':orderId')

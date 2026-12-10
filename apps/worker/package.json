@@ -9,7 +9,8 @@
     "start": "node dist/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint src",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run src --passWithNoTests",
+    "test:worker": "vitest run test/worker-flows.test.ts"
   },
   "dependencies": {
     "@ticketbox/contracts": "workspace:*",

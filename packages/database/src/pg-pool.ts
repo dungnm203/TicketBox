@@ -51,6 +51,7 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
 
 let primaryPool: Pool | undefined;
 let directPool: Pool | undefined;
+let replicaPool: Pool | undefined;
 
 export function getPrimaryPool(): Pool {
   if (!primaryPool) {
@@ -82,6 +83,50 @@ export function getDirectPrimaryPool(): Pool {
     });
   }
   return directPool;
+}
+
+export function getReplicaPool(): Pool {
+  if (!replicaPool) {
+    const connectionString =
+      process.env.DATABASE_REPLICA_URL ?? process.env.DATABASE_URL ?? process.env.DATABASE_DIRECT_URL;
+    if (!connectionString) {
+      throw new Error('DATABASE_REPLICA_URL, DATABASE_URL, or DATABASE_DIRECT_URL is required');
+    }
+    replicaPool = new Pool({
+      connectionString,
+      max: parsePositiveInt(process.env.DB_REPLICA_POOL_MAX ?? process.env.DB_POOL_MAX, 15),
+      connectionTimeoutMillis: parsePositiveInt(process.env.DB_REPLICA_CONNECT_TIMEOUT_MS, 1500),
+      idleTimeoutMillis: 30_000,
+    });
+  }
+  return replicaPool;
+}
+
+interface ReplicaLagRow {
+  in_recovery: boolean;
+  lag_ms: number | null;
+}
+
+export async function getReplicaLagMs(pool?: Pick<Pool, 'query'>): Promise<number | null> {
+  try {
+    const targetPool = pool ?? getReplicaPool();
+    const res = await targetPool.query<ReplicaLagRow>(
+      `SELECT
+         pg_is_in_recovery() AS in_recovery,
+         CASE
+           WHEN NOT pg_is_in_recovery() THEN 0
+           WHEN pg_last_xact_replay_timestamp() IS NULL THEN NULL
+           ELSE GREATEST(0, ROUND(EXTRACT(EPOCH FROM (NOW() - pg_last_xact_replay_timestamp())) * 1000))::int
+         END AS lag_ms`,
+    );
+    const row = res.rows[0];
+    if (!row || row.lag_ms === null || row.lag_ms === undefined) {
+      return null;
+    }
+    return Number(row.lag_ms);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -169,6 +214,9 @@ export async function closePgPools(): Promise<void> {
     }),
     directPool?.end().then(() => {
       directPool = undefined;
+    }),
+    replicaPool?.end().then(() => {
+      replicaPool = undefined;
     }),
   ]);
 }

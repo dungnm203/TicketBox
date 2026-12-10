@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import type { Pool, PoolClient } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
-import { CommitStatusUnknownError, runCpTransaction } from './pg-pool.js';
+import { CommitStatusUnknownError, getReplicaLagMs, runCpTransaction } from './pg-pool.js';
 
 interface MockClientHandle {
   client: PoolClient;
@@ -128,5 +128,33 @@ describe('runCpTransaction (unit)', () => {
     expect(queries).toContain('ROLLBACK');
     expect(queries).not.toContain('COMMIT');
     expect(releaseMock).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('getReplicaLagMs (unit)', () => {
+  it('returns lag_ms when replica query succeeds', async () => {
+    const mockPool: Pick<Pool, 'query'> = {
+      query: vi.fn(async () => ({
+        rows: [{ in_recovery: true, lag_ms: 42 }],
+      })) as unknown as Pool['query'],
+    };
+
+    await expect(getReplicaLagMs(mockPool)).resolves.toBe(42);
+  });
+
+  it('returns null when lag_ms is null or query throws', async () => {
+    const nullPool: Pick<Pool, 'query'> = {
+      query: vi.fn(async () => ({
+        rows: [{ in_recovery: true, lag_ms: null }],
+      })) as unknown as Pool['query'],
+    };
+    await expect(getReplicaLagMs(nullPool)).resolves.toBeNull();
+
+    const failingPool: Pick<Pool, 'query'> = {
+      query: vi.fn(async () => {
+        throw new Error('timeout');
+      }) as unknown as Pool['query'],
+    };
+    await expect(getReplicaLagMs(failingPool)).resolves.toBeNull();
   });
 });

@@ -6,7 +6,10 @@ export type IdempotencyScope =
   | 'order.create'
   | 'order.checkout'
   | 'order.cancel'
-  | 'order.refund';
+  | 'order.refund'
+  | 'admin.event.create'
+  | 'admin.area.create'
+  | 'admin.order.refund';
 
 export interface IdempotencyLease {
   recordId: bigint;

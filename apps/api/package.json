@@ -12,7 +12,9 @@
     "test": "vitest run src --passWithNoTests",
     "test:booking": "vitest run test/booking-api.contract.test.ts test/booking-idempotency.test.ts",
     "test:race": "vitest run test/booking-concurrency.test.ts",
-    "test:all": "vitest run"
+    "test:phase3": "vitest run test/phase3-e2e.test.ts",
+    "test:all": "vitest run",
+    "openapi": "tsx src/scripts/export-openapi.ts"
   },
   "dependencies": {
     "@fastify/cors": "^11.0.0",
@@ -20,11 +22,16 @@
     "@nestjs/common": "^11.1.0",
     "@nestjs/core": "^11.1.0",
     "@nestjs/platform-fastify": "^11.1.0",
+    "@nestjs/swagger": "^11.4.8",
+    "@scalar/fastify-api-reference": "^1.87.0",
     "@ticketbox/contracts": "workspace:*",
     "@ticketbox/database": "workspace:*",
+    "bullmq": "^5.81.6",
     "fastify": "^5.3.0",
+    "ioredis": "^5.11.1",
     "jose": "^6.3.0",
     "pino": "^10.0.0",
+    "prom-client": "^15.1.3",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2"
   },

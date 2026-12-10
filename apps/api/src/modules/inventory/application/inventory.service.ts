@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import {
   computeRetryDelayMs,
   ERROR_CODES,
@@ -12,6 +12,7 @@ import {
   getPgErrorCode,
   isRetryablePgError,
 } from '../../../common/errors/domain.error.js';
+import { MetricsService } from '../../../common/metrics/metrics.service.js';
 import type {
   ConcurrencyRetryOptions,
   ReleasedInventorySummary,
@@ -74,6 +75,8 @@ function mapSeatRow(row: SeatJoinRow): ReservedSeat {
 
 @Injectable()
 export class InventoryService {
+  constructor(@Optional() @Inject(MetricsService) private readonly metricsService?: MetricsService) {}
+
   async executeWithConcurrencyRetry<T>(
     operation: () => Promise<T>,
     options: ConcurrencyRetryOptions = {},
@@ -89,12 +92,17 @@ export class InventoryService {
           throw error;
         }
 
+        const sqlstate = getPgErrorCode(error);
+        if (sqlstate === '40P01' || sqlstate === '40001') {
+          this.metricsService?.recordTxRetry(sqlstate);
+        }
+
         if (attempt >= maxRetries) {
           throw new DomainError(
             ERROR_CODES.CONCURRENCY_CONFLICT,
             'Xung đột giao dịch đồng thời, vui lòng thử lại',
             409,
-            { sqlstate: getPgErrorCode(error), retries: maxRetries },
+            { sqlstate, retries: maxRetries },
           );
         }
 
@@ -420,6 +428,7 @@ export class InventoryService {
       );
     } catch (error) {
       if (getPgErrorCode(error) === '55P03') {
+        this.metricsService?.recordTxRetry('55P03');
         throw new DomainError(
           ERROR_CODES.SEAT_CONFLICT,
           'Ghế đang được người khác giữ khóa, vui lòng chọn ghế khác',

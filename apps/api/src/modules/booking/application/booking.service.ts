@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import {
   canTransitionOrder,
   ERROR_CODES,
@@ -8,16 +8,29 @@ import {
   type KeysetPaginationQuery,
   type LockStrategy,
 } from '@ticketbox/contracts';
-import { getPrimaryPool, runCpTransaction, type PgPoolClient } from '@ticketbox/database';
+import {
+  CommitStatusUnknownError,
+  getPrimaryPool,
+  runCpTransaction,
+  type PgPoolClient,
+} from '@ticketbox/database';
 import type { TicketboxRequestContext } from '../../../common/context/request-context.js';
 import {
   DomainError,
   getPgConstraintName,
   getPgErrorCode,
 } from '../../../common/errors/domain.error.js';
+import { MetricsService } from '../../../common/metrics/metrics.service.js';
 import type { AuthenticatedUser } from '../../auth/domain/authenticated-user.js';
 import { IdempotencyService } from '../../idempotency/application/idempotency.service.js';
+import { IdempotencyLeaseLostError } from '../../idempotency/domain/idempotency.types.js';
 import { InventoryService } from '../../inventory/application/inventory.service.js';
+import {
+  LocalConcurrencyGuard,
+  REDIS_GATE_PORT,
+  type RedisGatePort,
+} from '../../inventory/domain/redis-gate.port.js';
+import { WaitingRoomService } from '../../waiting-room/application/waiting-room.service.js';
 import type {
   CancelOrderResponse,
   CheckoutOrderResponse,
@@ -86,6 +99,7 @@ interface LockedOrderForCheckoutRow {
 interface LockedOrderForCancelRow {
   booking_order_id: string;
   event_id: string;
+  event_public_id: string;
   booking_order_status: BookingOrderStatus;
 }
 
@@ -117,6 +131,12 @@ export class BookingService {
     @Inject(IdempotencyService) private readonly idempotencyService: IdempotencyService,
     @Inject(InventoryService) private readonly inventoryService: InventoryService,
     @Inject(PaymentGatewayService) private readonly paymentGatewayService: PaymentGatewayService,
+    @Optional() @Inject(WaitingRoomService) private readonly waitingRoomService?: WaitingRoomService,
+    @Optional() @Inject(REDIS_GATE_PORT) private readonly redisGate?: RedisGatePort,
+    @Optional()
+    @Inject(LocalConcurrencyGuard)
+    private readonly localConcurrencyGuard?: LocalConcurrencyGuard,
+    @Optional() @Inject(MetricsService) private readonly metricsService?: MetricsService,
   ) {}
 
   async createOrder(
@@ -125,6 +145,7 @@ export class BookingService {
     idempotencyKey: string,
     lockStrategy: LockStrategy,
     ctx: TicketboxRequestContext,
+    admissionToken?: string,
   ): Promise<CreateOrderResponse> {
     const leaseResult = await this.idempotencyService.acquireLease({
       scope: 'order.create',
@@ -148,10 +169,59 @@ export class BookingService {
 
     const { lease } = leaseResult;
     const isolation = lockStrategy === 'serializable_ssi' ? 'SERIALIZABLE' : 'READ COMMITTED';
+    let gateAcquired = false;
+    let localRelease: (() => void) | undefined;
+    let earlyReleased = false;
+    const tierGateItems = input.tiers.map((t) => ({
+      ticketTierId: t.ticketTierId,
+      quantity: t.quantity,
+    }));
 
     try {
-      return await this.inventoryService.executeWithConcurrencyRetry(() =>
-        runCpTransaction(
+      const wrCheckRes = await getPrimaryPool().query<{ event_waiting_room_enabled: boolean }>(
+        `SELECT event_waiting_room_enabled
+         FROM event
+         WHERE event_public_id = $1`,
+        [input.eventId],
+      );
+
+      if (wrCheckRes.rows[0]?.event_waiting_room_enabled === true && this.waitingRoomService) {
+        try {
+          await this.waitingRoomService.verifyAndConsumeAdmissionToken(
+            admissionToken,
+            user.userId,
+            input.eventId,
+          );
+        } catch (wrError) {
+          earlyReleased = true;
+          await this.idempotencyService.releaseLease(lease);
+          this.metricsService?.recordBookingAttempt(lockStrategy, 'error');
+          throw wrError;
+        }
+      }
+
+      if (lockStrategy === 'redis_gate_db_commit' && tierGateItems.length > 0 && this.redisGate) {
+        const gateRes = await this.redisGate.acquireTiers(input.eventId, tierGateItems);
+        if (gateRes.status === 'sold_out') {
+          earlyReleased = true;
+          await this.idempotencyService.releaseLease(lease);
+          this.metricsService?.recordBookingAttempt(lockStrategy, 'conflict');
+          throw new DomainError(ERROR_CODES.SOLD_OUT, 'Khu vực vé đứng đã hết vé', 409, {
+            ticketTierId: Number(gateRes.ticketTierId),
+          });
+        }
+        if (gateRes.status === 'fallback') {
+          this.metricsService?.recordRedisFallback('cp', gateRes.reason);
+          localRelease = this.localConcurrencyGuard?.acquireOrThrow();
+        } else {
+          gateAcquired = true;
+        }
+      }
+
+      let response: CreateOrderResponse;
+      try {
+        response = await this.inventoryService.executeWithConcurrencyRetry(() =>
+          runCpTransaction(
           async (client) => {
             const event = await this.loadOnSaleEvent(client, input.eventId);
             const eventId = BigInt(event.event_id);
@@ -367,8 +437,37 @@ export class BookingService {
           },
           { isolation, syncCommit: 'on' },
         ),
-      );
+        );
+      } finally {
+        localRelease?.();
+      }
+
+      this.metricsService?.recordBookingAttempt(lockStrategy, 'held');
+      return response;
     } catch (error) {
+      if (earlyReleased) {
+        throw error;
+      }
+
+      const isUnknownCommit =
+        error instanceof CommitStatusUnknownError ||
+        (error instanceof DomainError && error.code === ERROR_CODES.COMMIT_STATUS_UNKNOWN);
+      const isLeaseLost = error instanceof IdempotencyLeaseLostError;
+
+      if (error instanceof CommitStatusUnknownError) {
+        this.metricsService?.recordCommitStatusUnknown('order.create', error.reason);
+      }
+
+      if (gateAcquired && this.redisGate && !isUnknownCommit && !isLeaseLost) {
+        await this.redisGate.compensateTiers(input.eventId, tierGateItems);
+      }
+
+      if (error instanceof DomainError && error.status === 409) {
+        this.metricsService?.recordBookingAttempt(lockStrategy, 'conflict');
+      } else {
+        this.metricsService?.recordBookingAttempt(lockStrategy, 'error');
+      }
+
       return this.idempotencyService.handleExecutionError(lease, error);
     }
   }
@@ -800,6 +899,9 @@ export class BookingService {
         ),
       );
     } catch (error) {
+      if (error instanceof CommitStatusUnknownError) {
+        this.metricsService?.recordCommitStatusUnknown('order.checkout', error.reason);
+      }
       return this.idempotencyService.handleExecutionError(lease, error);
     }
 
@@ -869,11 +971,12 @@ export class BookingService {
         runCpTransaction(
           async (client) => {
             const orderRes = await client.query<LockedOrderForCancelRow>(
-              `SELECT booking_order_id, event_id, booking_order_status
-               FROM booking_order
-               WHERE booking_order_public_id = $1
-                 AND user_id = $2
-               FOR UPDATE`,
+              `SELECT o.booking_order_id, o.event_id, e.event_public_id, o.booking_order_status
+               FROM booking_order o
+               JOIN event e ON e.event_id = o.event_id
+               WHERE o.booking_order_public_id = $1
+                 AND o.user_id = $2
+               FOR UPDATE OF o`,
               [orderPublicId, user.userId.toString()],
             );
 
@@ -932,6 +1035,7 @@ export class BookingService {
                 [
                   eventId.toString(),
                   JSON.stringify({
+                    eventId: order.event_public_id,
                     orderId: orderPublicId,
                     changes: released.releasedSeatIds.map((id) => ({
                       eventSeatId: Number(id),
@@ -952,6 +1056,7 @@ export class BookingService {
                 [
                   eventId.toString(),
                   JSON.stringify({
+                    eventId: order.event_public_id,
                     orderId: orderPublicId,
                     changes: released.releasedTiers.map((t) => ({
                       ticketTierId: Number(t.ticketTierId),
@@ -988,6 +1093,9 @@ export class BookingService {
         ),
       );
     } catch (error) {
+      if (error instanceof CommitStatusUnknownError) {
+        this.metricsService?.recordCommitStatusUnknown('order.cancel', error.reason);
+      }
       return this.idempotencyService.handleExecutionError(lease, error);
     }
   }
